@@ -58,9 +58,9 @@ fi
 #
 #MALLOC_MMAP_MAX_=65536            # default : 65536
 #MALLOC_MMAP_THRESHOLD_=131072     # default : 131072 (128K)
-MALLOC_TRIM_THRESHOLD_=0           # default : 131072 (128K)
+#MALLOC_TRIM_THRESHOLD_=0          # default : 131072 (128K)
 #MALLOC_ARENA_MAX=                 # default : core * 8
-export MALLOC_TRIM_THRESHOLD_
+#export MALLOC_TRIM_THRESHOLD_
 
 #
 # preloading library for another memory library
