@@ -1,0 +1,123 @@
+h2. *Description*
+
+CHAR(N) UTF-8 컬럼의 레코드 읽기(readval) 시, 디스크에 저장된 고정 길이 데이터에서 실제 유효 바이트 수를 계산하기 위해 *intl_char_size* → *intl_nextchar_utf8* 를 문자 단위로 O(N) 순회한다. 이 과정이 전체 CPU의 *49.20%* 를 차지하며, 실제 데이터 비교(0.55%)보다 약 90배 비싸다.
+
+*프로파일링 환경*
+* 모드: csql -S (Standalone)
+* DB: demodb (사용자 dba)
+
+*1) 테이블 스키마 및 데이터 준비*
+{noformat}
+csql -S -u dba demodb << 'EOF'
+drop table if exists t1;
+create table t1 (c1 int, c2 char(100), c3 varchar(100));
+
+insert into t1
+with recursive cte (n) as (
+    select 1
+    union all
+    select n + 1 from cte where n < 2000
+  )
+select rownum, LEFT (SHA2 (RANDOM (), 512), 100), LEFT (SHA2 (RANDOM (), 512), 100)
+from cte a, cte b, cte c
+limit 10000000;
+
+insert into t1 values (-1, 'CUBRID TEST', 'CUBRID TEST');
+commit;
+EOF
+{noformat}
+
+*2) perf record로 프로파일 수집*
+{noformat}
+perf record -g -F 997 -o perf.data -- \
+  csql -S -u dba demodb \
+  -c "select /*+ parallel(0) */ count(*) from t1 where c2 = 'CUBRID TEST';"
+{noformat}
+
+* -g: call graph(스택 트레이스) 수집
+* -F 997: 1초당 997회 샘플링 (다른 주기 이벤트와의 aliasing 회피 목적의 소수 주파수)
+* -o perf.data: 출력 파일명
+* call chain이 중간에 끊기면 -g dwarf 또는 -g lbr 사용
+
+*3) perf report로 hotspot 확인 (1차 - 함수별 self overhead)*
+{noformat}
+perf report --stdio --no-children --percent-limit 1 -n -i perf.data | head -40
+{noformat}
+
+* --no-children: children(누적 호출 트리) 비용 제외, 함수 본문에서 직접 소비한 CPU만 표시
+* --percent-limit 1: 1% 미만 함수는 제외
+* -n: 샘플 수 표시
+* 어느 함수가 비싼지 한눈에 파악 가능. 본 분석의 49.20% / 14.07% / 30.84% 수치가 이 모드의 결과이다.
+
+*4) perf report로 call graph 확인 (2차 - 호출 경로 추적)*
+{noformat}
+perf report --stdio -g graph,1,caller --symbol-filter=intl_char_size -i perf.data
+{noformat}
+
+* graph,1,caller: 1% 이상의 노드만 표시하며, caller(호출자) 방향으로 call graph를 펼친다.
+* --symbol-filter=intl_char_size: 해당 함수가 등장하는 호출 경로만 표시 (1차에서 확인한 의심 함수로 좁혀서 본다)
+* 함수 심볼이 보이려면 debug 빌드(또는 debuginfo 설치)가 필요하다.
+* 권한 문제가 있을 경우: sudo sysctl -w kernel.perf_event_paranoid=-1
+
+*병목 Call Chain*
+{noformat}
+qexec_execute_mainblock
+ └─ scan_next_scan → scan_next_scan_local
+     └─ eval_data_filter
+         ├─ heap_attrinfo_read_dbvalues
+         │   └─ mr_data_readval_char
+         │       └─ intl_char_size                  ★ 14.07%
+         │           └─ intl_count_utf8_bytes
+         │               └─ intl_nextchar_utf8      ★ 30.84% + @plt 4.29%
+         └─ eval_pred_comp0
+             └─ mr_cmpval_char → lang_fastcmp_byte  ← 실제 비교 (0.55%)
+{noformat}
+
+*근본 원인*
+
+CHAR(N) UTF-8은 디스크에 4 × N 바이트를 고정 할당하며(STR_SIZE 매크로), 실제 데이터 이후의 잔여 공간은 모두 0x20(공백)으로 채운다. CHAR 패딩과 잔여 공간이 모두 동일한 0x20이므로 바이트 경계를 역방향 스캔으로 구분할 수 없고, 디스크에 바이트 길이 정보도 없기 때문에 *mr_readval_char_internal* 에서 매번 precision 개 문자를 정방향 순회하여 바이트 수를 계산해야 한다.
+
+{noformat}
+CHAR(100) UTF-8, 'CUBRID TEST' 저장 시 디스크 레이아웃:
+[C][U][B][R][I][D][ ][T][E][S][T][ ][ ]...[ ][ ][ ]...[ ]
+|<-- 11문자 실데이터 -->|<-- 89문자 패딩(0x20) -->|<-- 300바이트 잔여(0x20) -->|
+|<---------- 100문자 (precision) = 100바이트 ---------->|
+|<------------------------- 400바이트 (STR_SIZE) --------------------------->|
+{noformat}
+
+*비용 증폭 요인*
+* 매 레코드마다 호출 (1,000만 건 heap full scan 시 전 행 대상)
+* 실제 데이터가 11바이트뿐이어도 패딩 포함 precision 100개 문자 전체를 순회
+* DB_VALUE에서 문자열 길이 요청 시에도 캐시 없이 매번 *intl_char_count* 재호출
+
+*타 DBMS 비교*
+
+업계 표준은 actual byte length를 레코드에 포함하는 것이며, 문자 순회로 바이트 수를 계산하는 DBMS는 없다.
+
+||DBMS||전략||readval 시 문자 순회||
+|*CUBRID*|고정 4×N 바이트, 길이 정보 없음|*O(N) 순회 필요*|
+|PostgreSQL|varlena 헤더에 바이트 길이 포함|불필요|
+|MySQL InnoDB|레코드 헤더에 actual byte length 포함|불필요|
+|Oracle|컬럼 앞 길이 프리픽스|불필요|
+
+h2. *Specification Changes*
+
+TBD
+
+h2. *Implementation*
+
+TBD
+
+h2. *Acceptance Criteria (A/C)*
+
+* CHAR(N) UTF-8 컬럼의 readval 경로에서 *intl_char_size* / *intl_nextchar_utf8* 의 CPU overhead가 현재 49.20%에서 유의미하게 감소할 것
+* LENGTH, SUBSTR 등 문자열 함수의 결과가 기존과 동일할 것
+* CHAR 타입의 비교, 네트워크 전송, 출력 결과에 변경이 없을 것
+* 기존 데이터에 대한 하위 호환성이 보장될 것
+
+h2. *Definition of done (DoD)*
+
+* CHAR(N) UTF-8 readval 경로의 perf 프로파일에서 intl 함수 비중이 개선됨을 측정 결과로 확인
+* CHAR 타입 관련 기존 SQL 테스트(비교, 문자열 함수, 정렬, 인덱스 스캔) 전수 통과
+* 멀티바이트 문자(한국어, 이모지 등)가 포함된 CHAR 컬럼에서도 정확한 결과 확인
+* 코드 리뷰 완료
